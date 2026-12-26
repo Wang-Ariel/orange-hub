@@ -240,7 +240,7 @@ await test("前端：关闭设置、切换账号 / 登出、pagehide、「我已
   assert.ok(settings.includes("${renderArtifactTokenCard()}"));
   assert.match(appJs, /action === "close-settings"[^\n]*\n\s+state\.settingsOpen = false;\n\s+resetArtifactTokenState\(\);/);
   assert.match(appJs, /action === "artifact-token-hide"\) \{[\s\S]{0,200}wipeArtifactTokenSecret\(\)/);
-  assert.match(block, /window\.addEventListener\("pagehide", \(\) => \{\n\s+if \(wipeArtifactTokenSecret\(\)\) render\(\);/);
+  assert.match(block, /window\.addEventListener\("pagehide", \(\) => \{\n\s+artifactTokenGen \+= 1;\n\s+wipeArtifactTokenSecret\(\);/);
   const rotateFn = fnBody("rotateArtifactToken");
   assert.ok(rotateFn.includes("isArtifactTokenRequestCurrent(gen, ownerKey, t)"), "迟到的 rotate 响应（已关闭 / 已切号）必须被丢弃");
 });
@@ -287,6 +287,61 @@ await test("Service Worker 不缓存 /api/artifact-host/*（只缓存缩略图�
     const rx = new Function(`return ${m[1]};`)();
     assert.equal(rx.test("/api/artifact-host/my-token"), false, `${re} must not match the token endpoint`);
   }
+});
+
+// ---------- 复审回归（REQUEST_CHANGES @ 051aff1）：P1-1 ~ P1-4 与 P2 ----------
+await test("[回归 P1-1] 切号 / 退出：首次 await 之前同步作废请求并移除明文 DOM；退出确认在点击的同一任务内清空", async () => {
+  const wipe = fnBody("wipeArtifactTokenSecret");
+  assert.ok(wipe.indexOf("purgeArtifactTokenSecretDom();") >= 0 && wipe.indexOf("purgeArtifactTokenSecretDom();") < wipe.indexOf("if (!t || !t.reveal) return false;"),
+    "wipe must remove rendered plaintext nodes synchronously, even when the in-memory reveal is already gone");
+  assert.ok(fnBody("purgeArtifactTokenSecretDom").includes('document.querySelectorAll("[data-artifact-token-reveal]").forEach((el) => el.remove());'));
+  const signOut = fnBody("handleSignOut")
+    .split("\n")
+    .filter((l) => !l.trim().startsWith("//"))
+    .join("\n");
+  const firstAwait = signOut.indexOf("await ");
+  const reset = signOut.indexOf("resetArtifactTokenState();");
+  assert.ok(reset > 0 && reset < firstAwait, "handleSignOut must reset the token card before its first await");
+  assert.match(appJs, /confirmLabel: "确认退出",[\s\S]{0,200}onConfirmNow: \(\) => resetArtifactTokenState\(\),/);
+  assert.match(appJs, /if \(dlg && typeof dlg\.onConfirmNow === "function"\) dlg\.onConfirmNow\(\);\n\s+state\.confirmDialog = null;/);
+});
+
+await test("[回归 P1-2] pagehide 递增请求代数使在途 rotate 失效；bfcache 恢复只重读元数据", async () => {
+  const hide = block.slice(block.indexOf('window.addEventListener("pagehide"'));
+  assert.ok(hide.indexOf("artifactTokenGen += 1;") < hide.indexOf("wipeArtifactTokenSecret();"));
+  assert.match(block, /window\.addEventListener\("pageshow", \(e\) => \{\n\s+if \(e && e\.persisted && state\.settingsOpen[^\n]*\n\s+loadArtifactToken\(\{ force: true \}\);/);
+  const rotateFn = fnBody("rotateArtifactToken");
+  const stale = rotateFn.indexOf("if (!isArtifactTokenRequestCurrent(gen, ownerKey, t)) {");
+  assert.ok(stale > 0 && stale < rotateFn.indexOf("t.reveal = {"), "stale rotate responses must return before writing any plaintext");
+});
+
+await test("[回归 P1-3] 剪贴板 API 失败后，备用 textarea 复制前先确认明文仍在展示", async () => {
+  const write = fnBody("writeClipboardText");
+  const guard = write.indexOf('if (typeof canFallback === "function" && !canFallback()) return false;');
+  assert.ok(guard > 0 && guard < write.indexOf('document.createElement("textarea")'));
+  const copy = fnBody("copyArtifactToken");
+  assert.ok(copy.includes("await writeClipboardText(text, stillShown);"));
+  assert.match(copy, /const stillShown = \(\) =>\s+state\.artifactToken === t && t\.reveal === reveal && gen === artifactTokenGen && ownerKey === getCurrentAccountKey\(\) && state\.settingsOpen;/);
+});
+
+await test("[回归 P1-4] 在途 rotate 按账号跨设置页重开跟踪：按钮保持加载态、不重复 POST，结束后强制重读元数据", async () => {
+  assert.ok(appJs.includes("  let artifactTokenPendingRotate = null;"));
+  assert.ok(fnBody("isArtifactTokenRotatePending").includes("artifactTokenPendingRotate.ownerKey === getCurrentAccountKey()"));
+  const rotateFn = fnBody("rotateArtifactToken");
+  assert.ok(rotateFn.includes("if (!t || t.busy || isArtifactTokenRotatePending() ||"), "entry guard");
+  assert.ok(rotateFn.includes("if (!ok || state.artifactToken !== t || t.busy || isArtifactTokenRotatePending() ||"), "post-confirm guard");
+  assert.ok(rotateFn.indexOf("artifactTokenPendingRotate = pending;") < rotateFn.indexOf("await requestArtifactToken("));
+  assert.ok(rotateFn.includes("if (artifactTokenPendingRotate === pending) artifactTokenPendingRotate = null;"));
+  assert.ok(rotateFn.includes("loadArtifactToken({ force: true });"));
+  assert.ok(fnBody("loadArtifactToken").includes('if ((opts && opts.force) || !(t.status === "ready" && t.info)) t.status = "loading";'));
+  const card = fnBody("renderArtifactTokenCard");
+  assert.ok(card.includes("const busy = t.busy || isArtifactTokenRotatePending();"));
+  assert.ok(!/\$\{t\.busy \?/.test(card), "buttons must use the cross-reopen busy flag");
+});
+
+await test("[回归 P2] 副标题精简为一行：「供 Eureka 发布网页，自动归属当前账号」", async () => {
+  assert.ok(block.includes('<p class="artifact-token-desc">供 Eureka 发布网页，自动归属当前账号</p>'));
+  assert.ok(!block.includes("发布后自动归属到你的账号"));
 });
 
 console.log(`=== Artifact token settings contract: ${passed} passed ===`);

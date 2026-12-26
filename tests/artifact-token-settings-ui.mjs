@@ -27,7 +27,10 @@ const mock = ctx.mockArtifactHost;
 let ctxOff = null;
 let browser;
 let passed = 0;
+// ARTIFACT_TOKEN_UI_ONLY=<子串> 只跑名称包含该子串的用例（用于单独复现回归用例的修前红 / 修后绿）。
+const ONLY = process.env.ARTIFACT_TOKEN_UI_ONLY || "";
 async function test(name, fn) {
+  if (ONLY && !name.includes(ONLY)) return;
   await fn();
   passed++;
   console.log(`  [PASS] ${name}`);
@@ -49,13 +52,25 @@ async function openSession(vp, cookie, opts = {}) {
   });
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: fixture.baseUrl });
   await context.addCookies([{ name: "access_token", value: cookie.replace("access_token=", ""), url: fixture.baseUrl }]);
-  const s = { context, calls: [], requests: [], console: [], errors: [], strip: [], networkFail: false };
+  // holdRotate：把 rotate 挂起在 mock 处理之前（服务端尚未生成），直到测试调用 s.releaseRotate()。
+  const s = { context, calls: [], requests: [], console: [], errors: [], strip: [], networkFail: false, holdRotate: false };
+  s.rotateArrived = null;
+  s.armRotateHold = () => {
+    s.holdRotate = true;
+    s.rotateGate = new Promise((resolve) => (s.releaseRotate = resolve));
+    s.rotateArrivedPromise = new Promise((resolve) => (s.rotateArrived = resolve));
+  };
   await context.route("**/api/artifact-host/**", async (route) => {
     const req = route.request();
     const headers = await req.allHeaders();
     const pathname = new URL(req.url()).pathname;
     s.calls.push({ method: req.method(), path: pathname, headers });
     if (s.networkFail) return route.abort("failed");
+    if (s.holdRotate && pathname.endsWith("/rotate")) {
+      s.holdRotate = false;
+      s.rotateArrived();
+      await s.rotateGate;
+    }
     const forwarded = Object.fromEntries(Object.entries(headers).filter(([k]) => !s.strip.includes(k.toLowerCase())));
     const out = host.handle({ method: req.method(), path: pathname, headers: forwarded });
     return route.fulfill({ status: out.status, headers: out.headers, body: out.body });
@@ -140,6 +155,8 @@ async function assertCardLayout(page, vp, label) {
     const pre = c.querySelector(".artifact-token-env");
     const pr = pre && pre.getBoundingClientRect();
     const head = c.querySelector(".artifact-token-head").getBoundingClientRect();
+    const desc = c.querySelector(".artifact-token-desc");
+    const descLines = Math.round(desc.getBoundingClientRect().height / parseFloat(getComputedStyle(desc).lineHeight));
     return {
       docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       modalOverflow: modal.scrollWidth - modal.clientWidth,
@@ -147,6 +164,7 @@ async function assertCardLayout(page, vp, label) {
       card: { left: cr.left, right: cr.right },
       modal: { left: mr.left, right: mr.right },
       headH: head.height,
+      descLines,
       btns,
       grid,
       pre: pre ? { sw: pre.scrollWidth, cw: pre.clientWidth, left: pr.left, right: pr.right } : null,
@@ -158,6 +176,7 @@ async function assertCardLayout(page, vp, label) {
   assert.ok(g.card.left >= g.modal.left - 0.5 && g.card.right <= g.modal.right + 0.5, `${label}: card escapes the modal`);
   assert.ok(g.card.right <= vp.width && g.card.left >= 0, `${label}: card escapes the viewport`);
   assert.ok(g.headH <= 32, `${label}: card header must stay on one row (${g.headH}px)`);
+  assert.equal(g.descLines, 1, `${label}: subtitle must stay on one line (no orphan character)`);
   for (const b of g.btns) {
     assert.ok(b.h >= 34 && b.h <= 40, `${label}: button "${b.text}" height ${b.h}px`);
     assert.ok(b.left >= g.card.left - 0.5 && b.right <= g.card.right + 0.5, `${label}: button "${b.text}" escapes the card`);
@@ -229,7 +248,7 @@ try {
       const c = card(page);
       assert.ok((await c.textContent()).includes("尚未生成个人部署令牌"));
       assert.equal((await c.locator(".badge").textContent()).trim(), "未生成");
-      assert.ok((await c.locator(".artifact-token-desc").textContent()).includes("供 Eureka share-to-relay 发布网页使用，发布后自动归属到你的账号"));
+      assert.ok((await c.locator(".artifact-token-desc").textContent()).includes("供 Eureka 发布网页，自动归属当前账号"));
       assert.equal(await c.locator('[data-action="artifact-token-rotate"]').textContent().then((t) => t.trim()), "生成我的部署令牌");
       const getCall = s.calls.find((x) => x.path === "/api/artifact-host/my-token");
       assert.equal(getCall.headers["x-requested-with"], "fetch", "GET must carry X-Requested-With: fetch");
@@ -340,6 +359,146 @@ try {
       await s.context.close();
     });
   }
+
+  // ---- 复审回归（P1-1 ~ P1-4）：修复前全部为红 ----
+  await test("[回归 P1-1] 390px 切换账号 / 确认退出：首次 await 之前同步清空明文 DOM，退出请求挂起期间页面零明文", async () => {
+    for (const action of ["switch-account", "signout"]) {
+      mock.reset();
+      const s = await openSession(MOBILE, ROLES.member.cookie);
+      const { page } = s;
+      let releaseSignOut;
+      const signOutGate = new Promise((r) => (releaseSignOut = r));
+      await s.context.route("**/api/auth/signOut", async (route) => {
+        await signOutGate;
+        await route.fulfill({ status: 500, body: "{}" }).catch(() => {});
+      });
+      await openSettings(s);
+      await waitCardState(page, "ready");
+      await card(page).locator('[data-action="artifact-token-rotate"]').click();
+      await page.locator("[data-artifact-token-reveal]").waitFor();
+      const token = /RELAY_ARTIFACT_TOKEN=(\S+)/.exec(await readEnvBlock(page))[1];
+      if (action === "signout") {
+        await page.locator('.modal-card [data-action="signout"]').click();
+        await page.locator('[data-action="confirm-dialog-ok"]').waitFor();
+      }
+      // 触发后在同一个同步任务里检查 DOM：不能等到任何 await 之后才清空
+      const leakedSync = await page.evaluate(
+        ({ act, tok }) => {
+          const el = act === "signout" ? document.querySelector('[data-action="confirm-dialog-ok"]') : document.querySelector('.modal-card [data-action="switch-account"]');
+          el.click();
+          return document.documentElement.outerHTML.includes(tok);
+        },
+        { act: action, tok: token }
+      );
+      assert.equal(leakedSync, false, `${action}: plaintext must be gone synchronously`);
+      await page.waitForTimeout(400);
+      await assertNoPlaintext(page, [token], `${action} while signOut is pending`);
+      releaseSignOut();
+      await page.waitForTimeout(400);
+      await assertNoPlaintext(page, [token], `${action} after failed signOut`);
+      assert.deepEqual(s.errors, []);
+      await s.context.close();
+    }
+  });
+
+  await test("[回归 P1-2] 390px pagehide 时在途 rotate 的响应作废：不回写明文，返回后只重读前缀等元数据", async () => {
+    mock.reset();
+    const s = await openSession(MOBILE, ROLES.member.cookie);
+    const { page } = s;
+    await openSettings(s);
+    await waitCardState(page, "ready");
+    s.armRotateHold();
+    await card(page).locator('[data-action="artifact-token-rotate"]').click();
+    await s.rotateArrivedPromise;
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+    s.releaseRotate();
+    await page.waitForTimeout(600);
+    assert.equal(await page.locator("[data-artifact-token-reveal]").count(), 0, "late rotate response must not reveal plaintext");
+    const stored = Object.values(mock.storedRecords());
+    assert.equal(stored.length, 1, "server did rotate");
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+    await page.waitForFunction((prefix) => (document.querySelector(".artifact-token-card") || {}).textContent?.includes(prefix + "…"), stored[0].prefix);
+    assert.equal((await card(page).locator(".badge").textContent()).trim(), "已生成");
+    assert.equal(await page.locator("[data-artifact-token-reveal]").count(), 0);
+    assert.ok(!/mhk_[0-9a-f]{20,}/.test(await page.evaluate(() => document.documentElement.outerHTML)), "no plaintext anywhere after restore");
+    assert.deepEqual(s.errors, []);
+    await s.context.close();
+  });
+
+  await test("[回归 P1-3] 390px 剪贴板 API 慢失败期间点「隐藏」：备用复制中止，旧明文绝不重新插回 DOM", async () => {
+    mock.reset();
+    const s = await openSession(MOBILE, ROLES.member.cookie);
+    const { page } = s;
+    await openSettings(s);
+    await waitCardState(page, "ready");
+    await card(page).locator('[data-action="artifact-token-rotate"]').click();
+    await page.locator("[data-artifact-token-reveal]").waitFor();
+    const token = /RELAY_ARTIFACT_TOKEN=(\S+)/.exec(await readEnvBlock(page))[1];
+    await page.evaluate((tok) => {
+      window.__reinserted = [];
+      window.__execCopies = 0;
+      navigator.clipboard.writeText = () => new Promise((_, reject) => setTimeout(() => reject(new Error("denied")), 500));
+      const origExec = document.execCommand.bind(document);
+      document.execCommand = (cmd, ...rest) => {
+        if (cmd === "copy") window.__execCopies++;
+        return origExec(cmd, ...rest);
+      };
+      // 插入那一刻同步检查（备用复制的 textarea 会在 finally 中被清空并移除，事后观察不到）
+      const origAppend = Node.prototype.appendChild;
+      Node.prototype.appendChild = function (n) {
+        const text = (n && (n.value || "")) + (n && (n.textContent || ""));
+        if (text.includes(tok)) window.__reinserted.push(n.nodeName);
+        return origAppend.call(this, n);
+      };
+    }, token);
+    await card(page).locator('[data-action="artifact-token-copy-token"]').click();
+    await card(page).locator('[data-action="artifact-token-hide"]').click();
+    await page.waitForTimeout(900);
+    const probe = await page.evaluate(() => ({ reinserted: window.__reinserted, execCopies: window.__execCopies }));
+    assert.deepEqual(probe.reinserted, [], `hidden plaintext was re-inserted into the DOM: ${probe.reinserted.join(",")}`);
+    assert.equal(probe.execCopies, 0, "fallback copy must be aborted once the token was hidden");
+    await assertNoPlaintext(page, [token], "after hide during slow clipboard failure");
+    assert.deepEqual(s.errors, []);
+    await s.context.close();
+  });
+
+  await test("[回归 P1-4] 390px 生成请求在途时关开设置：按钮保持「正在生成…」禁用、不发第二次 POST；结束后自动刷新元数据", async () => {
+    mock.reset();
+    const s = await openSession(MOBILE, ROLES.member.cookie);
+    const { page } = s;
+    await openSettings(s);
+    await waitCardState(page, "ready");
+    s.armRotateHold();
+    await card(page).locator('[data-action="artifact-token-rotate"]').click();
+    await s.rotateArrivedPromise;
+    await closeSettings(page);
+    await openSettings(s);
+    await waitCardState(page, "ready");
+    const btn = card(page).locator('[data-action="artifact-token-rotate"]');
+    assert.equal(await btn.isDisabled(), true, "rotate must stay disabled while the previous rotate is pending");
+    assert.ok((await btn.textContent()).includes("正在生成"), await btn.textContent());
+    await btn.click({ force: true, timeout: 1500 }).catch(() => {});
+    await page.waitForTimeout(300);
+    assert.equal(rotateCalls(s).length, 1, "no second POST may be sent");
+    await shot(page, "artifact-token-pending-reopen-390.png");
+    s.releaseRotate();
+    let stored = null;
+    for (let i = 0; i < 40 && !stored; i++) {
+      stored = Object.values(mock.storedRecords())[0] || null;
+      if (!stored) await page.waitForTimeout(50);
+    }
+    assert.ok(stored, "server must have rotated");
+    await page.waitForFunction((prefix) => (document.querySelector(".artifact-token-card") || {}).textContent?.includes(prefix + "…"), stored.prefix);
+    assert.equal(await page.locator("[data-artifact-token-reveal]").count(), 0, "plaintext of the dropped response must never show");
+    const again = card(page).locator('[data-action="artifact-token-rotate"]');
+    assert.equal((await again.textContent()).trim(), "重新生成令牌");
+    await again.click();
+    await page.locator("#fh-dialog-backdrop").waitFor();
+    await page.click("#fh-dialog-cancel");
+    assert.equal(rotateCalls(s).length, 1, "confirmation is required now that a token exists");
+    assert.deepEqual(s.errors, []);
+    await s.context.close();
+  });
 
   await test("390px CSRF：缺 X-Requested-With 的 rotate 被 403 拦截，卡片内显式报错且不出明文；恢复后可重试成功", async () => {
     mock.reset();

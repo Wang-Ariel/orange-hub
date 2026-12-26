@@ -1589,6 +1589,8 @@
   // 网页托管部署令牌请求代数与「已复制」计时器；提前声明，确保启动早期的 clearAllClientCaches 也能安全重置。
   let artifactTokenGen = 0;
   let artifactTokenCopiedTimer = null;
+  // 在途的 rotate（{ ownerKey }）：设置页关掉再打开也要记得，避免在服务端状态未知时跳过二次确认再发一次 POST。
+  let artifactTokenPendingRotate = null;
 
   function isActionBusy(key) {
     return Boolean(state.busyActions && state.busyActions[key]);
@@ -4771,6 +4773,8 @@
   }
 
   async function handleSignOut(redirectToSignIn) {
+    // 退出请求可能很慢：首次 await 之前同步作废令牌请求，并把页面上的明文节点立即移除。
+    resetArtifactTokenState();
     if (signOutInProgress) {
       return { ok: false, status: "already_in_progress" };
     }
@@ -20580,16 +20584,27 @@
     return { status: "idle", info: null, error: "", actionError: "", busy: false, reveal: null, copied: "" };
   }
 
+  // 同步移除页面上已渲染的明文节点，不等下一次 render()（切号 / 退出 / 离页时可能不会马上重绘）。
+  function purgeArtifactTokenSecretDom() {
+    if (typeof document === "undefined") return;
+    document.querySelectorAll("[data-artifact-token-reveal]").forEach((el) => el.remove());
+  }
+
   function wipeArtifactTokenSecret() {
     if (artifactTokenCopiedTimer) {
       clearTimeout(artifactTokenCopiedTimer);
       artifactTokenCopiedTimer = null;
     }
+    purgeArtifactTokenSecretDom();
     const t = state.artifactToken;
     if (!t || !t.reveal) return false;
     t.reveal = null;
     t.copied = "";
     return true;
+  }
+
+  function isArtifactTokenRotatePending() {
+    return Boolean(artifactTokenPendingRotate && artifactTokenPendingRotate.ownerKey === getCurrentAccountKey());
   }
 
   // 作废所有在途请求并清空明文；关闭设置、切换账号与登出都会走到这里。
@@ -20677,7 +20692,7 @@
     return { status: res.status, ok: res.ok, data };
   }
 
-  function loadArtifactToken() {
+  function loadArtifactToken(opts) {
     if (!state.settingsOpen || !state.me || !state.me.authenticated) return;
     const features = state.me.features;
     if (features && features.artifacts === false) {
@@ -20692,7 +20707,7 @@
     t.busy = false;
     t.error = "";
     t.actionError = "";
-    if (!(t.status === "ready" && t.info)) t.status = "loading";
+    if ((opts && opts.force) || !(t.status === "ready" && t.info)) t.status = "loading";
     (async () => {
       const res = await requestArtifactToken(ARTIFACT_TOKEN_API, {
         headers: { Accept: "application/json", "X-Requested-With": "fetch" },
@@ -20720,7 +20735,7 @@
 
   async function rotateArtifactToken() {
     const t = state.artifactToken;
-    if (!t || t.busy || t.status !== "ready" || !t.info || !state.settingsOpen) return;
+    if (!t || t.busy || isArtifactTokenRotatePending() || t.status !== "ready" || !t.info || !state.settingsOpen) return;
     if (t.info.hasToken) {
       const ok = await showConfirmDialog({
         title: "重新生成部署令牌？",
@@ -20728,10 +20743,12 @@
         confirmLabel: "重新生成",
         danger: true,
       });
-      if (!ok || state.artifactToken !== t || t.busy || !state.settingsOpen) return;
+      if (!ok || state.artifactToken !== t || t.busy || isArtifactTokenRotatePending() || !state.settingsOpen) return;
     }
     const gen = ++artifactTokenGen;
     const ownerKey = getCurrentAccountKey();
+    const pending = { ownerKey };
+    artifactTokenPendingRotate = pending;
     wipeArtifactTokenSecret();
     t.busy = true;
     t.actionError = "";
@@ -20741,8 +20758,17 @@
       headers: { Accept: "application/json", "Content-Type": "application/json", "X-Requested-With": "fetch" },
       body: "{}",
     });
-    // 设置已关闭或账号已切换：丢弃响应（含明文），重新打开时只会读到新前缀。
-    if (!isArtifactTokenRequestCurrent(gen, ownerKey, t)) return;
+    if (artifactTokenPendingRotate === pending) artifactTokenPendingRotate = null;
+    // 设置已关闭 / 重开、离页或账号已切换：丢弃响应（含明文）。同一账号的设置仍开着时只重读前缀等元数据，
+    // 在读到之前按钮保持加载态，绝不在「是否已有令牌」未知时放行下一次生成。
+    if (!isArtifactTokenRequestCurrent(gen, ownerKey, t)) {
+      if (state.artifactToken === t) t.busy = false;
+      if (state.settingsOpen && state.me && state.me.authenticated && ownerKey === getCurrentAccountKey()) {
+        loadArtifactToken({ force: true });
+        render();
+      }
+      return;
+    }
     const data = res && res.data;
     t.busy = false;
     const token = res && res.ok && data && typeof data.token === "string" ? data.token.trim() : "";
@@ -20767,13 +20793,15 @@
     render();
   }
 
-  async function writeClipboardText(text) {
+  // canFallback：剪贴板 API 失败后、把文本放进临时 textarea 之前再确认一次（明文可能已被隐藏 / 清除）。
+  async function writeClipboardText(text, canFallback) {
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
         await navigator.clipboard.writeText(text);
         return true;
       }
     } catch (_e) {}
+    if (typeof canFallback === "function" && !canFallback()) return false;
     let ta = null;
     try {
       ta = document.createElement("textarea");
@@ -20800,8 +20828,12 @@
     const reveal = t && t.reveal;
     if (!reveal) return;
     const text = kind === "env" ? buildArtifactTokenEnv(reveal) : reveal.token;
-    const ok = await writeClipboardText(text);
-    if (state.artifactToken !== t || t.reveal !== reveal) return;
+    const gen = artifactTokenGen;
+    const ownerKey = getCurrentAccountKey();
+    const stillShown = () =>
+      state.artifactToken === t && t.reveal === reveal && gen === artifactTokenGen && ownerKey === getCurrentAccountKey() && state.settingsOpen;
+    const ok = await writeClipboardText(text, stillShown);
+    if (!stillShown()) return;
     if (!ok) {
       t.copied = "";
       t.actionError = "复制失败，请长按或拖选上方内容手动复制";
@@ -20826,6 +20858,7 @@
     const t = state.artifactToken;
     if (!t || t.status === "idle" || t.status === "hidden") return "";
     const info = t.info;
+    const busy = t.busy || isArtifactTokenRotatePending();
     const badge =
       t.status === "ready" && info
         ? `<span class="badge ${info.hasToken ? "badge-family" : "badge-private"}">${info.hasToken ? "已生成" : "未生成"}</span>`
@@ -20844,8 +20877,8 @@
       body = `
         <div class="artifact-token-empty">尚未生成个人部署令牌</div>
         ${actionError}
-        <button type="button" class="btn btn-primary btn-sm artifact-token-block" data-action="artifact-token-rotate" ${t.busy ? "disabled aria-busy=\"true\"" : ""}>${
-          t.busy ? `<span class="btn-spinner" aria-hidden="true"></span><span>正在生成…</span>` : `${icon("key", 14)}<span>生成我的部署令牌</span>`
+        <button type="button" class="btn btn-primary btn-sm artifact-token-block" data-action="artifact-token-rotate" ${busy ? "disabled aria-busy=\"true\"" : ""}>${
+          busy ? `<span class="btn-spinner" aria-hidden="true"></span><span>正在生成…</span>` : `${icon("key", 14)}<span>生成我的部署令牌</span>`
         }</button>`;
     } else {
       const created = formatArtifactTokenTime(info.createdAt);
@@ -20877,8 +20910,8 @@
         body = `
           ${meta}
           ${actionError}
-          <button type="button" class="btn btn-secondary btn-sm artifact-token-block" data-action="artifact-token-rotate" ${t.busy ? "disabled aria-busy=\"true\"" : ""}>${
-            t.busy ? `<span class="btn-spinner" aria-hidden="true"></span><span>正在重新生成…</span>` : `${icon("refresh", 14)}<span>重新生成令牌</span>`
+          <button type="button" class="btn btn-secondary btn-sm artifact-token-block" data-action="artifact-token-rotate" ${busy ? "disabled aria-busy=\"true\"" : ""}>${
+            busy ? `<span class="btn-spinner" aria-hidden="true"></span><span>正在重新生成…</span>` : `${icon("refresh", 14)}<span>重新生成令牌</span>`
           }</button>`;
       }
     }
@@ -20888,15 +20921,24 @@
           <span class="artifact-token-title">${icon("key", 16)}<span>网页托管部署令牌</span></span>
           ${badge}
         </div>
-        <p class="artifact-token-desc">供 Eureka share-to-relay 发布网页使用，发布后自动归属到你的账号</p>
+        <p class="artifact-token-desc">供 Eureka 发布网页，自动归属当前账号</p>
         <div class="artifact-token-body">${body}</div>
       </section>
     `;
   }
 
-  // 页面进入 bfcache 前清掉明文，返回时只剩前缀与时间。
+  // 页面离开 / 进入 bfcache 前：作废在途的读取与生成响应（迟到的 rotate 不再回写明文），同步清掉明文节点。
   window.addEventListener("pagehide", () => {
-    if (wipeArtifactTokenSecret()) render();
+    artifactTokenGen += 1;
+    wipeArtifactTokenSecret();
+    if (state.artifactToken && state.artifactToken.status !== "idle") render();
+  });
+  // 从 bfcache 返回且设置仍开着：只重新读取前缀与时间等非明文元数据。
+  window.addEventListener("pageshow", (e) => {
+    if (e && e.persisted && state.settingsOpen && state.artifactToken && state.artifactToken.status !== "idle") {
+      loadArtifactToken({ force: true });
+      render();
+    }
   });
 
   // 小橘传书 /drop 极简 PWA 只服务 iPhone / iPad（Safari 及其主屏幕 Web App）：
@@ -23730,6 +23772,8 @@
       const dlg = state.confirmDialog;
       const fn = dlg && typeof dlg.onConfirm === "function" ? dlg.onConfirm : null;
       const closesOverlay = dlg && dlg.closesOverlay ? dlg.closesOverlay : "";
+      // onConfirmNow：确认点击的同一同步任务内执行（onConfirm 可能要等返回键历史回退之后才跑）。
+      if (dlg && typeof dlg.onConfirmNow === "function") dlg.onConfirmNow();
       state.confirmDialog = null;
       if (closesOverlay) {
         if (fn) fn();
@@ -24055,6 +24099,8 @@
         cancelLabel: "取消",
         confirmLabel: "确认退出",
         danger: true,
+        // 确认即同步清掉令牌明文；真正的退出流程在历史回退后异步开始。
+        onConfirmNow: () => resetArtifactTokenState(),
         onConfirm: () => {
           handleSignOut(false);
         },
