@@ -325,13 +325,13 @@ await test("[回归 P1-3] 剪贴板 API 失败后，备用 textarea 复制前先
 });
 
 await test("[回归 P1-4] 在途 rotate 按账号跨设置页重开跟踪：按钮保持加载态、不重复 POST，结束后强制重读元数据", async () => {
-  assert.ok(appJs.includes("  let artifactTokenPendingRotate = null;"));
-  assert.ok(fnBody("isArtifactTokenRotatePending").includes("artifactTokenPendingRotate.ownerKey === getCurrentAccountKey()"));
+  assert.ok(appJs.includes("  const artifactTokenPendingRotates = new Map();"), "in-flight rotates are keyed per account");
+  assert.ok(fnBody("isArtifactTokenRotatePending").includes("return Boolean(key) && artifactTokenPendingRotates.has(key);"));
   const rotateFn = fnBody("rotateArtifactToken");
   assert.ok(rotateFn.includes("if (!t || t.busy || isArtifactTokenRotatePending() ||"), "entry guard");
   assert.ok(rotateFn.includes("if (!ok || state.artifactToken !== t || t.busy || isArtifactTokenRotatePending() ||"), "post-confirm guard");
-  assert.ok(rotateFn.indexOf("artifactTokenPendingRotate = pending;") < rotateFn.indexOf("await requestArtifactToken("));
-  assert.ok(rotateFn.includes("if (artifactTokenPendingRotate === pending) artifactTokenPendingRotate = null;"));
+  assert.ok(rotateFn.indexOf("artifactTokenPendingRotates.set(ownerKey, pending);") < rotateFn.indexOf("await requestArtifactToken("));
+  assert.ok(rotateFn.includes("if (artifactTokenPendingRotates.get(ownerKey) === pending) artifactTokenPendingRotates.delete(ownerKey);"));
   assert.ok(rotateFn.includes("loadArtifactToken({ force: true });"));
   assert.ok(fnBody("loadArtifactToken").includes('if ((opts && opts.force) || !(t.status === "ready" && t.info)) t.status = "loading";'));
   const card = fnBody("renderArtifactTokenCard");
@@ -342,6 +342,107 @@ await test("[回归 P1-4] 在途 rotate 按账号跨设置页重开跟踪：按�
 await test("[回归 P2] 副标题精简为一行：「供 Eureka 发布网页，自动归属当前账号」", async () => {
   assert.ok(block.includes('<p class="artifact-token-desc">供 Eureka 发布网页，自动归属当前账号</p>'));
   assert.ok(!block.includes("发布后自动归属到你的账号"));
+});
+
+// ---------- 二轮复审回归（@ f3080eb）：跨标签页 A → B → A 切号时在途 rotate 互不覆盖 ----------
+// 从 app.js 抽出真实的令牌卡片函数，在隔离沙箱里注入可控的网络 / 账号桩，按事件顺序逐步重放。
+function loadRotateHarness() {
+  const pick = (name) => {
+    const m = new RegExp(`(?:async )?function ${name}\\(`).exec(appJs);
+    assert.ok(m, `missing function ${name}`);
+    const end = appJs.indexOf("\n  }\n", m.index);
+    return appJs.slice(m.index, end + 4);
+  };
+  const decl = /^\s*(?:let|const) artifactTokenPendingRotate\w*\s*=[^\n]*$/m.exec(appJs);
+  assert.ok(decl, "missing in-flight rotate tracker declaration");
+  const fns = [
+    "createArtifactTokenState",
+    "purgeArtifactTokenSecretDom",
+    "wipeArtifactTokenSecret",
+    "resetArtifactTokenState",
+    "isArtifactTokenRotatePending",
+    "isArtifactTokenRequestCurrent",
+    "rotateArtifactToken",
+  ].map(pick);
+  const env = { state: { settingsOpen: true, me: null, artifactToken: null }, posts: [], loads: [] };
+  const factory = new Function(
+    "env",
+    [
+      "const state = env.state;",
+      'const ARTIFACT_TOKEN_API = "/api/artifact-host/my-token";',
+      "const ARTIFACT_TOKEN_VALUE_RE = /^[A-Za-z0-9_.-]{8,256}$/;",
+      'const ARTIFACT_TOKEN_ENV_PATH = "~/.eureka/relay-artifact.env";',
+      'const getCurrentAccountKey = () => (state.me && state.me.user ? state.me.user.id : "");',
+      "const render = () => {};",
+      "const showConfirmDialog = async () => true;",
+      'const describeArtifactTokenError = (status) => "HTTP " + status;',
+      "const loadArtifactToken = () => { env.loads.push(getCurrentAccountKey()); };",
+      "const requestArtifactToken = (url) => new Promise((resolve) => env.posts.push({ owner: getCurrentAccountKey(), url, resolve }));",
+      "let artifactTokenGen = 0;",
+      "let artifactTokenCopiedTimer = null;",
+      decl[0],
+      ...fns,
+      "return { rotateArtifactToken, resetArtifactTokenState, isArtifactTokenRotatePending };",
+    ].join("\n")
+  );
+  return { env, h: factory(env) };
+}
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const okRotate = (owner, hex) => ({
+  status: 200,
+  ok: true,
+  data: { token: `mhk_${hex.repeat(64)}`, prefix: `mhk_${hex.repeat(4)}`, createdAt: "2026-12-27T00:00:00.000Z", owner },
+});
+
+await test("[回归 二轮 P1] 跨标签页 A → B → A 切号：在途 rotate 按账号独立跟踪，B 不覆盖 A、A 不重复 POST，完成只清自己的条目", async () => {
+  const { env, h } = loadRotateHarness();
+  // 切到某账号并打开设置：卡片已读到「尚未生成」（服务端还没提交在途的那次生成）
+  const showAccount = (uid) => {
+    env.state.me = { authenticated: true, user: { id: uid } };
+    h.resetArtifactTokenState();
+    Object.assign(env.state.artifactToken, {
+      status: "ready",
+      info: { hasToken: false, prefix: "", owner: uid, createdAt: "", lastUsedAt: "" },
+    });
+  };
+  const postsBy = (uid) => env.posts.filter((p) => p.owner === uid).length;
+
+  showAccount("A");
+  h.rotateArtifactToken();
+  await flush();
+  assert.equal(postsBy("A"), 1);
+
+  showAccount("B"); // 另一标签页切到 B，B 也开始生成
+  assert.equal(h.isArtifactTokenRotatePending(), false, "B has nothing in flight yet");
+  h.rotateArtifactToken();
+  await flush();
+  assert.equal(postsBy("B"), 1);
+
+  showAccount("A"); // 再切回 A：A 的生成仍在服务端处理中
+  assert.equal(h.isArtifactTokenRotatePending(), true, "A's in-flight rotate must survive B's rotate");
+  h.rotateArtifactToken();
+  await flush();
+  assert.equal(postsBy("A"), 1, "A must not send a second POST that would void the first token");
+
+  env.posts.find((p) => p.owner === "B").resolve(okRotate("b", "b"));
+  await flush();
+  assert.equal(h.isArtifactTokenRotatePending(), true, "B finishing must not clear A's entry");
+  assert.equal(env.state.artifactToken.reveal, null, "B's plaintext must never land on A's card");
+  assert.deepEqual(env.loads, [], "B's stale completion must not reload A's metadata");
+
+  env.posts.find((p) => p.owner === "A").resolve(okRotate("a", "a"));
+  await flush();
+  assert.equal(h.isArtifactTokenRotatePending(), false, "A's own completion clears A's entry");
+  assert.equal(env.state.artifactToken.reveal, null, "the dropped response's plaintext is never shown");
+  assert.deepEqual(env.loads, ["A"], "A re-reads non-secret metadata once its stale rotate settles");
+
+  h.rotateArtifactToken();
+  await flush();
+  assert.equal(postsBy("A"), 2, "once settled, A may rotate again");
+
+  showAccount("B");
+  assert.equal(h.isArtifactTokenRotatePending(), false, "B's entry was cleared when B's request finished");
 });
 
 console.log(`=== Artifact token settings contract: ${passed} passed ===`);

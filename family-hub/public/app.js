@@ -1589,8 +1589,9 @@
   // 网页托管部署令牌请求代数与「已复制」计时器；提前声明，确保启动早期的 clearAllClientCaches 也能安全重置。
   let artifactTokenGen = 0;
   let artifactTokenCopiedTimer = null;
-  // 在途的 rotate（{ ownerKey }）：设置页关掉再打开也要记得，避免在服务端状态未知时跳过二次确认再发一次 POST。
-  let artifactTokenPendingRotate = null;
+  // 在途的 rotate，按账号（userId）分别记录：设置页关掉再打开、或跨标签页 A → B → A 切号都不会互相覆盖，
+  // 避免在服务端状态未知时跳过二次确认再发一次 POST（作废首枚令牌）。
+  const artifactTokenPendingRotates = new Map();
 
   function isActionBusy(key) {
     return Boolean(state.busyActions && state.busyActions[key]);
@@ -20604,7 +20605,8 @@
   }
 
   function isArtifactTokenRotatePending() {
-    return Boolean(artifactTokenPendingRotate && artifactTokenPendingRotate.ownerKey === getCurrentAccountKey());
+    const key = getCurrentAccountKey();
+    return Boolean(key) && artifactTokenPendingRotates.has(key);
   }
 
   // 作废所有在途请求并清空明文；关闭设置、切换账号与登出都会走到这里。
@@ -20747,8 +20749,8 @@
     }
     const gen = ++artifactTokenGen;
     const ownerKey = getCurrentAccountKey();
-    const pending = { ownerKey };
-    artifactTokenPendingRotate = pending;
+    const pending = {};
+    artifactTokenPendingRotates.set(ownerKey, pending);
     wipeArtifactTokenSecret();
     t.busy = true;
     t.actionError = "";
@@ -20758,7 +20760,8 @@
       headers: { Accept: "application/json", "Content-Type": "application/json", "X-Requested-With": "fetch" },
       body: "{}",
     });
-    if (artifactTokenPendingRotate === pending) artifactTokenPendingRotate = null;
+    // 只清除本账号、且正是这一次请求的条目
+    if (artifactTokenPendingRotates.get(ownerKey) === pending) artifactTokenPendingRotates.delete(ownerKey);
     // 设置已关闭 / 重开、离页或账号已切换：丢弃响应（含明文）。同一账号的设置仍开着时只重读前缀等元数据，
     // 在读到之前按钮保持加载态，绝不在「是否已有令牌」未知时放行下一次生成。
     if (!isArtifactTokenRequestCurrent(gen, ownerKey, t)) {
